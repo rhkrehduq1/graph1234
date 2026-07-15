@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>지오지브라 Engine - 수식 실시간 동기화</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/11.8.0/math.js"></script>
+    <style>
+        body { font-family: sans-serif; display: flex; margin: 20px; background: #f5f5f5; user-select: none; }
+        #sidebar { width: 380px; padding: 20px; background: white; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin-right: 20px; max-height: 90vh; overflow-y: auto; }
+        #canvas-container { background: white; padding: 10px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        canvas { border: 1px solid #ccc; background: #ffffff; cursor: crosshair; }
+        
+        .input-group { margin-bottom: 20px; padding-bottom: 15px; border-bottom: 1px solid #eee; }
+        label { display: block; font-weight: bold; margin-bottom: 8px; font-size: 14px; color: #333; }
+        
+        .parametric-box { background: #f9f9f9; padding: 12px; border-radius: 6px; border: 1px solid #e0e0e0; margin-bottom: 8px; }
+        .param-input-row { display: flex; align-items: center; gap: 5px; margin-bottom: 6px; }
+        .param-input-row span { font-weight: bold; width: 45px; font-size: 13px; color: #555; }
+        
+        .range-row { display: flex; align-items: center; gap: 5px; font-size: 12px; color: #666; }
+        .range-row input { width: 50px; padding: 4px; text-align: center; }
+
+        .formula-container { display: flex; gap: 5px; margin-bottom: 5px; }
+        input[type="text"], input[type="number"], select { padding: 6px; border: 1px solid #ddd; border-radius: 4px; font-size: 13px; }
+        input[type="text"] { flex: 1; }
+        
+        .mode-container { display: flex; flex-direction: column; gap: 6px; margin-bottom: 15px; }
+        .btn-mode { padding: 10px; border: 1px solid #ccc; background: #fff; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 13px; text-align: left; display: flex; align-items: center; gap: 8px; transition: all 0.2s; }
+        .btn-mode.active { background: #007AFF; color: white; border-color: #007AFF; }
+        .btn-mode.rotate-mode { background: #34c759; color: white; border-color: #34c759; }
+        .btn-mode.fill-mode { background: #ff9500; color: white; border-color: #ff9500; }
+
+        .guide { background: #eef5fc; padding: 10px; border-radius: 4px; font-size: 12px; color: #333; margin-top: 15px; line-height: 1.6; }
+        .color-dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; align-self: center; }
+        .pivot-info { font-size: 13px; font-weight: bold; color: #d9534f; margin-bottom: 10px; }
+    </style>
+</head>
+<body>
+
+<div id="sidebar">
+    <h2>📊 지오지브라 Engine</h2>
+    <hr>
+    
+    <label>🎮 조작 모드 선택</label>
+    <div class="mode-container">
+        <button id="btn-move" class="btn-mode active" onclick="setMode('move')">✋ 평행이동</button>
+        <button id="btn-pivot-rotate" class="btn-mode" onclick="togglePivotRotateMode()">🎯 중심점 선택</button>
+        <button id="btn-fill" class="btn-mode" onclick="setMode('fill')">🎨 클릭 영역 색칠</button>
+    </div>
+
+    <div class="pivot-info" id="pivot-display">
+        🎯 회전 중심점: 지정 안 됨
+    </div>
+
+    <div class="input-group">
+        <label>🔄 매개변수 곡선 입력 (x(t), y(t))</label>
+        <div class="parametric-box">
+            <div class="param-input-row">
+                <span>x(t) =</span>
+                <input type="text" id="param-x" value="2 * cos(t)" oninput="updateParametricFromInput()">
+            </div>
+            <div class="param-input-row">
+                <span>y(t) =</span>
+                <input type="text" id="param-y" value="2 * sin(t)" oninput="updateParametricFromInput()">
+            </div>
+            <div class="range-row">
+                <span>범위:</span>
+                <input type="number" id="t-min" value="0" step="0.1" oninput="updateParametricFromInput()"> 
+                <span>≤ t ≤</span>
+                <input type="number" id="t-max" value="6.28" step="0.1" oninput="updateParametricFromInput()">
+            </div>
+        </div>
+    </div>
+
+    <div class="input-group">
+        <label>일반 함수 리스트</label>
+        <div id="formula-list">
+            <!-- 동적 생성 -->
+        </div>
+    </div>
+
+    <div class="guide" id="guide-text">
+        <strong>💡 수식 실시간 반영</strong><br>
+        • 그래프를 드래그하거나 회전시키면 입력창의 **수식이 변형된 형태로 자동 수정**됩니다.<br>
+        • 영역을 클릭해 색을 채우고, 다시 클릭하면 지울 수 있습니다.
+    </div>
+</div>
+
+<div id="canvas-container">
+    <canvas id="graphCanvas" width="600" height="600"></canvas>
+</div>
+
+<script>
+    const canvas = document.getElementById('graphCanvas');
+    const ctx = canvas.getContext('2d');
+
+    let scale = 40; 
+    let offsetX = 0, offsetY = 0;
+
+    let currentMode = 'move'; 
+    let isDragging = false;
+    let dragTarget = null; 
+    let hoverTarget = null; 
+    let startX = 0, startY = 0;
+
+    let hoverSnapPoint = null;
+    let activePivot = null; 
+    let initialAngle = 0;
+    let graphStartAngle = 0;
+    let graphStartTranslate = { x: 0, y: 0 };
+
+    let filledRegions = [];
+    const DEFAULT_FILL_COLOR = "#007AFF";
+    const DEFAULT_FILL_OPACITY = "0.4";
+
+    let parametricCurve = {
+        rawX: "2 * cos(t)", rawY: "2 * sin(t)",
+        compiledX: math.compile("2 * cos(t)"), compiledY: math.compile("2 * sin(t)"),
+        tMin: 0, tMax: 6.28,
+        translateX: 0, translateY: 0,
+        rotation: 0,
+        pivot: null,
+        color: '#af52de'
+    };
+
+    let formulas = [
+        { text: "x^2 - 2", rawText: "x^2 - 2", baseText: "x^2 - 2", compiled: math.compile("x^2 - 2"), translateX: 0, translateY: 0, rotation: 0, pivot: null, color: '#ff3b30' },
+        { text: "log(x)", rawText: "log(x)", baseText: "log(x)", compiled: math.compile("log(x)"), translateX: 0, translateY: 0, rotation: 0, pivot: null, color: '#34c759' },
+        { text: "", rawText: "", baseText: "", compiled: null, translateX: 0, translateY: 0, rotation: 0, pivot: null, color: '#007AFF' }
+    ];
+
+    function getCenter() { return { x: canvas.width / 2 + offsetX, y: canvas.height / 2 + offsetY }; }
+    function toScreenX(mathX) { return getCenter().x + mathX * scale; }
+    function toScreenY(mathY) { return getCenter().y - mathY * scale; }
+    function toMathX(screenX) { return (screenX - getCenter().x) / scale; }
+    function toMathY(screenY) { return (getCenter().y - screenY) / scale; }
+
+    function clearPivot() {
+        activePivot = null;
+        parametricCurve.pivot = null;
+        formulas.forEach(f => f.pivot = null);
+        document.getElementById('pivot-display').textContent = '🎯 회전 중심점: 지정 안 됨';
+    }
+
+    function setMode(mode) {
+        currentMode = mode;
+        if (mode === 'move') clearPivot();
+
+        const btnMove = document.getElementById('btn-move');
+        const btnPivotRotate = document.getElementById('btn-pivot-rotate');
+        const btnFill = document.getElementById('btn-fill');
+
+        btnMove.classList.toggle('active', mode === 'move');
+        btnFill.classList.toggle('fill-mode', mode === 'fill');
+
+        btnPivotRotate.classList.remove('active', 'rotate-mode');
+        btnPivotRotate.textContent = '🎯 중심점 선택';
+
+        hoverSnapPoint = null;
+        renderAll();
+    }
+
+    function togglePivotRotateMode() {
+        const btnMove = document.getElementById('btn-move');
+        const btnPivotRotate = document.getElementById('btn-pivot-rotate');
+        const btnFill = document.getElementById('btn-fill');
+
+        btnMove.classList.remove('active');
+        btnFill.classList.remove('fill-mode');
+
+        if (currentMode !== 'setPivot' && currentMode !== 'rotate') {
+            currentMode = 'setPivot';
+            btnPivotRotate.classList.add('active');
+            btnPivotRotate.classList.remove('rotate-mode');
+            btnPivotRotate.textContent = '🎯 중심점 선택';
+        } else if (currentMode === 'setPivot') {
+            currentMode = 'rotate';
+            btnPivotRotate.classList.remove('active');
+            btnPivotRotate.classList.add('rotate-mode');
+            btnPivotRotate.textContent = '🔄 그래프 회전';
+            hoverSnapPoint = null;
+        } else if (currentMode === 'rotate') {
+            currentMode = 'setPivot';
+            btnPivotRotate.classList.add('active');
+            btnPivotRotate.classList.remove('rotate-mode');
+            btnPivotRotate.textContent = '🎯 중심점 선택';
+        }
+
+        renderAll();
+    }
+
+    function updateParametricFromInput() {
+        parametricCurve.rawX = document.getElementById('param-x').value;
+        parametricCurve.rawY = document.getElementById('param-y').value;
+        parametricCurve.tMin = parseFloat(document.getElementById('t-min').value) || 0;
+        parametricCurve.tMax = parseFloat(document.getElementById('t-max').value) || 6.28;
+        compileParametric();
+        renderAll();
+    }
+
+    function compileParametric() {
+        try { parametricCurve.compiledX = parametricCurve.rawX.trim() ? math.compile(parametricCurve.rawX) : null; } catch(e) { parametricCurve.compiledX = null; }
+        try { parametricCurve.compiledY = parametricCurve.rawY.trim() ? math.compile(parametricCurve.rawY) : null; } catch(e) { parametricCurve.compiledY = null; }
+    }
+
+    function renderInputs() {
+        const listDiv = document.getElementById('formula-list');
+        listDiv.innerHTML = '';
+        formulas.forEach((form, idx) => {
+            const container = document.createElement('div');
+            container.className = 'formula-container';
+            const dot = document.createElement('span');
+            dot.className = 'color-dot';
+            dot.style.backgroundColor = form.compiled ? form.color : '#ccc';
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = form.rawText;
+            input.placeholder = `f${idx+1}(x) = 수식 입력`;
+            
+            input.addEventListener('input', (e) => {
+                formulas[idx].rawText = e.target.value;
+                formulas[idx].baseText = e.target.value;
+                formulas[idx].translateX = 0;
+                formulas[idx].translateY = 0;
+                formulas[idx].rotation = 0;
+
+                try {
+                    if(e.target.value.trim() === "") formulas[idx].compiled = null;
+                    else formulas[idx].compiled = math.compile(e.target.value);
+                } catch(err) { formulas[idx].compiled = null; }
+
+                if (idx === formulas.length - 1 && e.target.value.length > 0) {
+                    const colors = ['#ff3b30', '#34c759', '#007AFF', '#ffcc00'];
+                    formulas.push({ text: "", rawText: "", baseText: "", compiled: null, translateX: 0, translateY: 0, rotation: 0, pivot: null, color: colors[formulas.length % colors.length] });
+                    renderInputs();
+                    setTimeout(() => listDiv.children[idx].querySelector('input').focus(), 0);
+                }
+                renderAll();
+            });
+            container.appendChild(dot); container.appendChild(input); listDiv.appendChild(container);
+        });
+    }
+
+    // --- 수식 변환 실시간 업데이트 함수 ---
+    function updateFormulasOnTransform(targetIdx) {
+        if (targetIdx === 'parametric') {
+            let tx = parametricCurve.translateX.toFixed(2);
+            let ty = parametricCurve.translateY.toFixed(2);
+            let px = parametricCurve.pivot ? parametricCurve.pivot.mathX.toFixed(2) : 0;
+            let py = parametricCurve.pivot ? parametricCurve.pivot.mathY.toFixed(2) : 0;
+            let rad = parametricCurve.rotation;
+
+            let origX = parametricCurve.rawX;
+            let origY = parametricCurve.rawY;
+
+            let cos = Math.cos(rad).toFixed(2);
+            let sin = Math.sin(rad).toFixed(2);
+
+            let newXExpr = `(${origX}) + ${tx}`;
+            let newYExpr = `(${origY}) + ${ty}`;
+
+            if (rad !== 0) {
+                newXExpr = `${cos}*(${origX} + ${tx} - ${px}) - ${sin}*(${origY} + ${ty} - ${py}) + ${px}`;
+                newYExpr = `${sin}*(${origX} + ${tx} - ${px}) + ${cos}*(${origY} + ${ty} - ${py}) + ${py}`;
+            }
+
+            document.getElementById('param-x').value = newXExpr;
+            document.getElementById('param-y').value = newYExpr;
+            return;
+        }
+
+        let form = formulas[targetIdx];
+        if (!form.baseText) return;
+
+        let h = form.translateX.toFixed(2);
+        let k = form.translateY.toFixed(2);
+        let rad = form.rotation;
+
+        let updatedExpr = form.baseText;
+
+        // 1. 평행이동 적용 f(x - h) + k
+        if (parseFloat(h) !== 0) {
+            let xSub = (h > 0) ? `(x - ${h})` : `(x + ${Math.abs(h)})`;
+            updatedExpr = updatedExpr.replace(/\bx\b/g, xSub);
+        }
+        if (parseFloat(k) !== 0) {
+            let kSub = (k > 0) ? ` + ${k}` : ` - ${Math.abs(k)}`;
+            updatedExpr = `(${updatedExpr})${kSub}`;
+        }
+
+        // 2. 회전 변환 적용
+        if (rad !== 0 && form.pivot) {
+            let px = form.pivot.mathX.toFixed(2);
+            let py = form.pivot.mathY.toFixed(2);
+            let cos = Math.cos(-rad).toFixed(2);
+            let sin = Math.sin(-rad).toFixed(2);
+            
+            let rotX = `(${cos}*(x - ${px}) - ${sin}*(y - ${py}) + ${px})`;
+            updatedExpr = updatedExpr.replace(/\bx\b/g, rotX);
+        }
+
+        form.rawText = updatedExpr;
+        
+        // UI 입력창 업데이트
+        const listDiv = document.getElementById('formula-list');
+        if (listDiv.children[targetIdx]) {
+            const input = listDiv.children[targetIdx].querySelector('input');
+            if (input) input.value = updatedExpr;
+        }
+    }
+
+    function drawGrid() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        const center = getCenter();
+        ctx.strokeStyle = '#e8e8e8'; ctx.lineWidth = 1;
+        
+        for (let x = center.x % scale; x < canvas.width; x += scale) {
+            ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+        }
+        for (let y = center.y % scale; y < canvas.height; y += scale) {
+            ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+        }
+
+        ctx.strokeStyle = '#333333'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(0, center.y); ctx.lineTo(canvas.width, center.y); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(center.x, 0); ctx.lineTo(center.x, canvas.height); ctx.stroke();
+    }
+
+    function transformPoint(x, y, tx, ty, rad, px, py) {
+        let mx = x + tx;
+        let my = y + ty;
+        let cos = Math.cos(rad);
+        let sin = Math.sin(rad);
+        let rx = cos * (mx - px) - sin * (my - py) + px;
+        let ry = sin * (mx - px) + cos * (my - py) + py;
+        return { x: rx, y: ry };
+    }
+
+    function performFloodFill(startX, startY) {
+        let px = Math.floor(startX);
+        let py = Math.floor(startY);
+
+        for (let i = filledRegions.length - 1; i >= 0; i--) {
+            let maskCtx = filledRegions[i].mask.getContext('2d');
+            let pixelData = maskCtx.getImageData(px, py, 1, 1).data;
+            if (pixelData[3] > 0) {
+                filledRegions.splice(i, 1);
+                renderAll();
+                return;
+            }
+        }
+
+        let offCanvas = document.createElement('canvas');
+        offCanvas.width = canvas.width;
+        offCanvas.height = canvas.height;
+        let offCtx = offCanvas.getContext('2d');
+
+        const center = getCenter();
+        offCtx.strokeStyle = '#000000';
+        offCtx.lineWidth = 2;
+
+        offCtx.beginPath();
+        offCtx.moveTo(0, center.y); offCtx.lineTo(canvas.width, center.y);
+        offCtx.moveTo(center.x, 0); offCtx.lineTo(center.x, canvas.height);
+        offCtx.stroke();
+
+        formulas.forEach(form => {
+            if (!form.compiled) return;
+            offCtx.beginPath();
+            let first = true;
+            let pxPt = form.pivot ? form.pivot.mathX : 0;
+            let pyPt = form.pivot ? form.pivot.mathY : 0;
+
+            for (let screenX = 0; screenX <= canvas.width; screenX += 2) {
+                let mathX = toMathX(screenX);
+                try {
+                    let mathY = form.compiled.evaluate({ x: mathX });
+                    if (typeof mathY === 'number' && !isNaN(mathY) && isFinite(mathY)) {
+                        let pt = transformPoint(mathX, mathY, form.translateX, form.translateY, form.rotation, pxPt, pyPt);
+                        let sx = toScreenX(pt.x);
+                        let sy = toScreenY(pt.y);
+                        if (first) { offCtx.moveTo(sx, sy); first = false; }
+                        else { offCtx.lineTo(sx, sy); }
+                    } else { first = true; }
+                } catch(e) { first = true; }
+            }
+            offCtx.stroke();
+        });
+
+        let imgData = offCtx.getImageData(0, 0, canvas.width, canvas.height);
+        let pixels = imgData.data;
+        let width = canvas.width;
+        let height = canvas.height;
+
+        let startPos = (py * width + px) * 4;
+
+        if (pixels[startPos + 3] !== 0) {
+            alert("선 위가 아닌 닫힌 내부 영역을 클릭해 주세요!");
+            return;
+        }
+
+        let fillCanvas = document.createElement('canvas');
+        fillCanvas.width = width;
+        fillCanvas.height = height;
+        let fillCtx = fillCanvas.getContext('2d');
+        let fillImgData = fillCtx.createImageData(width, height);
+        let fillPixels = fillImgData.data;
+
+        let queue = [[px, py]];
+        let visited = new Uint8Array(width * height);
+        visited[py * width + px] = 1;
+
+        while (queue.length > 0) {
+            let [x, y] = queue.pop();
+            let idx = (y * width + x) * 4;
+
+            fillPixels[idx] = 255;
+            fillPixels[idx + 1] = 255;
+            fillPixels[idx + 2] = 255;
+            fillPixels[idx + 3] = 255;
+
+            const neighbors = [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]];
+            for (let i = 0; i < 4; i++) {
+                let nx = neighbors[i][0];
+                let ny = neighbors[i][1];
+
+                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                    let nPos = ny * width + nx;
+                    let pIdx = nPos * 4;
+
+                    if (!visited[nPos] && pixels[pIdx + 3] === 0) {
+                        visited[nPos] = 1;
+                        queue.push([nx, ny]);
+                    }
+                }
+            }
+        }
+
+        fillCtx.putImageData(fillImgData, 0, 0);
+
+        filledRegions.push({
+            mask: fillCanvas,
+            color: DEFAULT_FILL_COLOR,
+            opacity: DEFAULT_FILL_OPACITY
+        });
+
+        renderAll();
+    }
+
+    function drawFilledRegions() {
+        filledRegions.forEach(region => {
+            ctx.save();
+            ctx.globalAlpha = parseFloat(region.opacity);
+
+            let tempCanvas = document.createElement('canvas');
+            tempCanvas.width = canvas.width;
+            tempCanvas.height = canvas.height;
+            let tempCtx = tempCanvas.getContext('2d');
+
+            tempCtx.fillStyle = region.color;
+            tempCtx.fillRect(0, 0, canvas.width, canvas.height);
+
+            tempCtx.globalCompositeOperation = 'destination-in';
+            tempCtx.drawImage(region.mask, 0, 0);
+
+            ctx.drawImage(tempCanvas, 0, 0);
+            ctx.restore();
+        });
+    }
+
+    function drawPivotAndHover() {
+        if (activePivot) {
+            let sx = toScreenX(activePivot.mathX);
+            let sy = toScreenY(activePivot.mathY);
+
+            ctx.strokeStyle = '#d9534f';
+            ctx.fillStyle = '#ffffff';
+            ctx.lineWidth = 3;
+
+            ctx.beginPath(); ctx.arc(sx, sy, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = '#d9534f';
+            ctx.beginPath(); ctx.arc(sx, sy, 3, 0, Math.PI * 2); ctx.fill();
+        }
+
+        if (currentMode === 'setPivot' && hoverSnapPoint && !isDragging) {
+            let sx = toScreenX(hoverSnapPoint.mathX);
+            let sy = toScreenY(hoverSnapPoint.mathY);
+
+            ctx.strokeStyle = '#007AFF';
+            ctx.fillStyle = 'rgba(0, 122, 255, 0.3)';
+            ctx.lineWidth = 2;
+
+            ctx.beginPath(); ctx.arc(sx, sy, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+            ctx.beginPath(); ctx.arc(sx, sy, 3, 0, Math.PI * 2); ctx.fillStyle = '#007AFF'; ctx.fill();
+        }
+    }
+
+    function drawFunctions() {
+        formulas.forEach((form, idx) => {
+            if (!form.compiled) return;
+
+            let isTarget = (isDragging && dragTarget === idx) || (!isDragging && hoverTarget === idx);
+
+            if (isTarget) {
+                ctx.strokeStyle = 'rgba(0, 122, 255, 0.4)';
+                ctx.lineWidth = 11;
+                drawSingleFunction(form);
+            }
+
+            ctx.strokeStyle = form.color;
+            ctx.lineWidth = isTarget ? 4 : 3;
+            drawSingleFunction(form);
+        });
+
+        if (parametricCurve.compiledX && parametricCurve.compiledY) {
+            let isTarget = (isDragging && dragTarget === 'parametric') || (!isDragging && hoverTarget === 'parametric');
+
+            if (isTarget) {
+                ctx.strokeStyle = 'rgba(0, 122, 255, 0.4)';
+                ctx.lineWidth = 11;
+                drawSingleParametric(parametricCurve);
+            }
+
+            ctx.strokeStyle = parametricCurve.color;
+            ctx.lineWidth = isTarget ? 4 : 3;
+            drawSingleParametric(parametricCurve);
+        }
+    }
+
+    function drawSingleFunction(form) {
+        ctx.beginPath();
+        let first = true;
+        let px = form.pivot ? form.pivot.mathX : 0;
+        let py = form.pivot ? form.pivot.mathY : 0;
+
+        for (let screenX = -200; screenX < canvas.width + 200; screenX += 2) {
+            let mathX = toMathX(screenX);
+            try {
+                let mathY = form.compiled.evaluate({ x: mathX });
+                if (typeof mathY === 'number' && !isNaN(mathY) && isFinite(mathY)) {
+                    let pt = transformPoint(mathX, mathY, form.translateX, form.translateY, form.rotation, px, py);
+                    let sx = toScreenX(pt.x);
+                    let sy = toScreenY(pt.y);
+
+                    if (first) { ctx.moveTo(sx, sy); first = false; }
+                    else { ctx.lineTo(sx, sy); }
+                } else { first = true; }
+            } catch(e) { first = true; }
+        }
+        ctx.stroke();
+    }
+
+    function drawSingleParametric(pCurve) {
+        ctx.beginPath();
+        let first = true;
+        let steps = 400;
+        let px = pCurve.pivot ? pCurve.pivot.mathX : 0;
+        let py = pCurve.pivot ? pCurve.pivot.mathY : 0;
+
+        for (let i = 0; i <= steps; i++) {
+            let t = pCurve.tMin + (pCurve.tMax - pCurve.tMin) * (i / steps);
+            try {
+                let mx = pCurve.compiledX.evaluate({ t: t });
+                let my = pCurve.compiledY.evaluate({ t: t });
+                if (!isNaN(mx) && !isNaN(my)) {
+                    let pt = transformPoint(mx, my, pCurve.translateX, pCurve.translateY, pCurve.rotation, px, py);
+                    let sx = toScreenX(pt.x);
+                    let sy = toScreenY(pt.y);
+
+                    if (first) { ctx.moveTo(sx, sy); first = false; }
+                    else { ctx.lineTo(sx, sy); }
+                }
+            } catch(e) {}
+        }
+        ctx.stroke();
+    }
+
+    function renderAll() {
+        drawGrid();
+        drawFilledRegions();
+        drawFunctions();
+        drawPivotAndHover();
+    }
+
+    function findSnapPoint(mMathX, mMathY) {
+        let pScreenX = toScreenX(mMathX);
+        let pScreenY = toScreenY(mMathY);
+        let closestInfo = null;
+        let minDist = 25;
+
+        formulas.forEach((form, idx) => {
+            if (!form.compiled) return;
+            let px = form.pivot ? form.pivot.mathX : 0;
+            let py = form.pivot ? form.pivot.mathY : 0;
+
+            for (let sx = pScreenX - 35; sx <= pScreenX + 35; sx += 1) {
+                let scanX = toMathX(sx);
+                try {
+                    let scanY = form.compiled.evaluate({ x: scanX });
+                    if (typeof scanY === 'number' && !isNaN(scanY)) {
+                        let pt = transformPoint(scanX, scanY, form.translateX, form.translateY, form.rotation, px, py);
+                        let dist = Math.hypot(toScreenX(pt.x) - pScreenX, toScreenY(pt.y) - pScreenY);
+                        if (dist < minDist) {
+                            minDist = dist;
+                            closestInfo = { idx: idx, mathX: pt.x, mathY: pt.y };
+                        }
+                    }
+                } catch(e) {}
+            }
+        });
+
+        return closestInfo;
+    }
+
+    // --- 마우스 이벤트 ---
+    canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const mX = e.clientX - rect.left;
+        const mY = e.clientY - rect.top;
+
+        if (currentMode === 'fill') {
+            performFloodFill(mX, mY);
+            return;
+        }
+
+        const mMathX = toMathX(mX);
+        const mMathY = toMathY(mY);
+        let snapPoint = findSnapPoint(mMathX, mMathY);
+
+        if (currentMode === 'setPivot') {
+            if (snapPoint) {
+                activePivot = snapPoint;
+                if (snapPoint.idx === 'parametric') {
+                    parametricCurve.pivot = { mathX: snapPoint.mathX, mathY: snapPoint.mathY };
+                } else {
+                    formulas[snapPoint.idx].pivot = { mathX: snapPoint.mathX, mathY: snapPoint.mathY };
+                }
+                document.getElementById('pivot-display').textContent = `🎯 중심점: (${snapPoint.mathX.toFixed(2)}, ${snapPoint.mathY.toFixed(2)})`;
+            } else {
+                alert("그래프 선 가까이의 점을 클릭해 주세요!");
+            }
+            return;
+        }
+
+        isDragging = true;
+        startX = mX; startY = mY;
+
+        if (snapPoint) {
+            dragTarget = snapPoint.idx;
+            let targetGraph = (dragTarget === 'parametric') ? parametricCurve : formulas[dragTarget];
+            
+            if (currentMode === 'rotate') {
+                if (!activePivot) {
+                    activePivot = { mathX: snapPoint.mathX, mathY: snapPoint.mathY };
+                    targetGraph.pivot = activePivot;
+                    document.getElementById('pivot-display').textContent = `🎯 중심점: (${activePivot.mathX.toFixed(2)}, ${activePivot.mathY.toFixed(2)})`;
+                }
+
+                let pivotSx = toScreenX(activePivot.mathX);
+                let pivotSy = toScreenY(activePivot.mathY);
+                initialAngle = Math.atan2(mY - pivotSy, mX - pivotSx);
+                graphStartAngle = targetGraph.rotation;
+            } else if (currentMode === 'move') {
+                graphStartTranslate = { x: targetGraph.translateX, y: targetGraph.translateY };
+            }
+        } else {
+            dragTarget = 'screen';
+            startX = mX - offsetX;
+            startY = mY - offsetY;
+        }
+        renderAll();
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+        if (currentMode === 'fill') return;
+
+        const rect = canvas.getBoundingClientRect();
+        const mX = e.clientX - rect.left;
+        const mY = e.clientY - rect.top;
+        const mMathX = toMathX(mX);
+        const mMathY = toMathY(mY);
+
+        if (isDragging) {
+            if (dragTarget === 'screen') {
+                offsetX = mX - startX;
+                offsetY = mY - startY;
+            } else {
+                let targetGraph = (dragTarget === 'parametric') ? parametricCurve : formulas[dragTarget];
+
+                if (currentMode === 'move') {
+                    let deltaMathX = (mX - startX) / scale;
+                    let deltaMathY = -(mY - startY) / scale;
+                    targetGraph.translateX = graphStartTranslate.x + deltaMathX;
+                    targetGraph.translateY = graphStartTranslate.y + deltaMathY;
+                } else if (currentMode === 'rotate') {
+                    let pivotSx = toScreenX(activePivot.mathX);
+                    let pivotSy = toScreenY(activePivot.mathY);
+                    let currentAngle = Math.atan2(mY - pivotSy, mX - pivotSx);
+                    let deltaAngle = currentAngle - initialAngle;
+
+                    targetGraph.rotation = graphStartAngle - deltaAngle;
+                }
+
+                // 🔄 그래프 변화에 따라 수식 실시간 업데이트
+                updateFormulasOnTransform(dragTarget);
+            }
+            renderAll();
+        } else {
+            let snapPoint = findSnapPoint(mMathX, mMathY);
+            let prevHoverTarget = hoverTarget;
+            let prevHoverSnap = hoverSnapPoint;
+
+            if (snapPoint) {
+                hoverTarget = snapPoint.idx;
+                hoverSnapPoint = snapPoint;
+            } else {
+                hoverTarget = null;
+                hoverSnapPoint = null;
+            }
+
+            if (prevHoverTarget !== hoverTarget || prevHoverSnap !== hoverSnapPoint) {
+                renderAll();
+            }
+        }
+    });
+
+    window.addEventListener('mouseup', () => { 
+        isDragging = false; 
+        dragTarget = null;
+        renderAll();
+    });
+    
+    canvas.addEventListener('mouseleave', () => { 
+        hoverSnapPoint = null; 
+        hoverTarget = null;
+        isDragging = false; 
+        dragTarget = null;
+        renderAll(); 
+    });
+
+    renderInputs(); compileParametric(); renderAll();
+</script>
+
+</body>
+</html>
